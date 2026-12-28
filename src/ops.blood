@@ -1,0 +1,335 @@
+namespace mochi_zenz
+
+// Raw-pointer versions of the non-GEMM hot operations. They keep the exact
+// arithmetic order of the reference scalar/slice implementation (needed for 999/999)
+// but avoid per-access bounds checks and can run in worker chunks.
+
+@inline
+@overflow(wrap)
+fn dot_f32_ptr(a: u64, b: u64, n: u64) -> f32 needs { std.Unsafe } {
+    let np = n - (n & 63)
+    let a0 = std.simd.f32x8.splat(0.0)
+    let a1 = std.simd.f32x8.splat(0.0)
+    let a2 = std.simd.f32x8.splat(0.0)
+    let a3 = std.simd.f32x8.splat(0.0)
+    let a4 = std.simd.f32x8.splat(0.0)
+    let a5 = std.simd.f32x8.splat(0.0)
+    let a6 = std.simd.f32x8.splat(0.0)
+    let a7 = std.simd.f32x8.splat(0.0)
+    let i: u64 = 0
+    while i < np {
+        a0 = std.simd.f32x8.fma(ld_f32x8(a + i * 4), ld_f32x8(b + i * 4), a0)
+        a1 = std.simd.f32x8.fma(ld_f32x8(a + (i + 8) * 4), ld_f32x8(b + (i + 8) * 4), a1)
+        a2 = std.simd.f32x8.fma(ld_f32x8(a + (i + 16) * 4), ld_f32x8(b + (i + 16) * 4), a2)
+        a3 = std.simd.f32x8.fma(ld_f32x8(a + (i + 24) * 4), ld_f32x8(b + (i + 24) * 4), a3)
+        a4 = std.simd.f32x8.fma(ld_f32x8(a + (i + 32) * 4), ld_f32x8(b + (i + 32) * 4), a4)
+        a5 = std.simd.f32x8.fma(ld_f32x8(a + (i + 40) * 4), ld_f32x8(b + (i + 40) * 4), a5)
+        a6 = std.simd.f32x8.fma(ld_f32x8(a + (i + 48) * 4), ld_f32x8(b + (i + 48) * 4), a6)
+        a7 = std.simd.f32x8.fma(ld_f32x8(a + (i + 56) * 4), ld_f32x8(b + (i + 56) * 4), a7)
+        i += 64
+    }
+    let z0 = std.simd.f32x8.add(a0, a4)
+    let z1 = std.simd.f32x8.add(a1, a5)
+    let z2 = std.simd.f32x8.add(a2, a6)
+    let z3 = std.simd.f32x8.add(a3, a7)
+    let w0 = std.simd.f32x8.add(z0, z2)
+    let w1 = std.simd.f32x8.add(z1, z3)
+    let sumf = hsum16_simd(w0, w1)
+    i = np
+    while i < n {
+        sumf += ld_f32(a + i * 4) * ld_f32(b + i * 4)
+        i += 1
+    }
+    return sumf
+}
+
+@overflow(wrap)
+fn router_tok(sa: u64, fa: u64, t: u64, reso: u64, rw: u64, rb: u64,
+              hidden_o: u64, write_o: u64) needs { std.Unsafe, CLibM } {
+    let roff = reso + t * 1024
+    let ro = sa + roff * 4
+    let ss = dot_f32_ptr(ro, ro, 1024)
+    let rms = 1.0 / std.f32.sqrt(ss / 1024.0 + 0.000001)
+    let gs: [f32; 8] = [0.0; 8]
+    let g: u64 = 0
+    while g < 8 {
+        let dv = dot_f32_ptr(ro, fa + (rw + g * 1024) * 4, 1024)
+        gs[g] = std.f32.fma(dv, rms, ld_f32(fa + (rb + g) * 4))
+        g += 1
+    }
+    let g0 = gs[0]
+    let g1 = gs[1]
+    let g2 = gs[2]
+    let g3 = gs[3]
+    let mx = std.f32.max(std.f32.max(g0, g1), std.f32.max(g2, g3))
+    let a = CLibM.expf(g0 - mx)
+    let b = CLibM.expf(g1 - mx)
+    let c = CLibM.expf(g2 - mx)
+    let d = CLibM.expf(g3 - mx)
+    let inv_sum = 1.0 / (a + b + c + d)
+    let ho = sa + (hidden_o + t * 256) * 4
+    let va = std.simd.f32x8.splat(a)
+    let vb = std.simd.f32x8.splat(b)
+    let vc = std.simd.f32x8.splat(c)
+    let vd = std.simd.f32x8.splat(d)
+    let vi = std.simd.f32x8.splat(inv_sum)
+    let i: u64 = 0
+    while i < 256 {
+        let x0 = ld_f32x8(ro + i * 4)
+        let x1 = ld_f32x8(ro + (256 + i) * 4)
+        let x2 = ld_f32x8(ro + (512 + i) * 4)
+        let x3 = ld_f32x8(ro + (768 + i) * 4)
+        let acc = std.simd.f32x8.mul(vb, x1)
+        let acc2 = std.simd.f32x8.fma(va, x0, acc)
+        let acc3 = std.simd.f32x8.fma(vc, x2, acc2)
+        let acc4 = std.simd.f32x8.fma(vd, x3, acc3)
+        let outv = std.simd.f32x8.mul(acc4, vi)
+        st_f32x8(ho + i * 4, outv)
+        i += 8
+    }
+    let s: u64 = 0
+    while s < 4 {
+        st_f32(sa + (write_o + t * 4 + s) * 4, 2.0 / (1.0 + CLibM.expf(-gs[4 + s])))
+        s += 1
+    }
+}
+
+@overflow(wrap)
+fn rms_tok(sa: u64, fa: u64, xo: u64, wo: u64, oo: u64) needs { std.Unsafe } {
+    let sum: f64 = 0.0
+    let i: u64 = 0
+    while i < 256 {
+        let v = ld_f32(sa + (xo + i) * 4)
+        sum += (v * v).to_f64()
+        i += 1
+    }
+    let mean = (sum / 256.0).to_f32()
+    let scale = 1.0 / std.f32.sqrt(mean + 0.000001)
+    i = 0
+    while i < 256 {
+        let v = ld_f32(sa + (xo + i) * 4)
+        let w = ld_f32(fa + (wo + i) * 4)
+        st_f32(sa + (oo + i) * 4, (v * scale) * w)
+        i += 1
+    }
+}
+
+@overflow(wrap)
+fn quantize_row_ptr(sa: u64, xo: u64, k: u64, qba: u64, qo: u64, sbase: u64) needs { std.Unsafe } {
+    let nb = k / 32
+    let magic = std.simd.f32x8.splat(12582912.0)
+    let b: u64 = 0
+    while b < nb {
+        let base = sa + (xo + b * 32) * 4
+        let v0 = ld_f32x8(base)
+        let v1 = ld_f32x8(base + 32)
+        let v2 = ld_f32x8(base + 64)
+        let v3 = ld_f32x8(base + 96)
+        let m01 = std.simd.f32x8.max(std.simd.f32x8.abs(v0), std.simd.f32x8.abs(v1))
+        let m23 = std.simd.f32x8.max(std.simd.f32x8.abs(v2), std.simd.f32x8.abs(v3))
+        let amax = std.simd.f32x8.reduce_max(std.simd.f32x8.max(m01, m23))
+        let d = amax / 127.0
+        st_f32(sa + (sbase + b) * 4, d.to_f16().to_f32())
+        let id = if amax != 0.0 { 127.0 / amax } else { 0.0 }
+        let sid = std.simd.f32x8.splat(id)
+        let r0 = std.simd.f32x8.sub(std.simd.f32x8.add(std.simd.f32x8.mul(v0, sid), magic), magic)
+        let r1 = std.simd.f32x8.sub(std.simd.f32x8.add(std.simd.f32x8.mul(v1, sid), magic), magic)
+        let r2 = std.simd.f32x8.sub(std.simd.f32x8.add(std.simd.f32x8.mul(v2, sid), magic), magic)
+        let r3 = std.simd.f32x8.sub(std.simd.f32x8.add(std.simd.f32x8.mul(v3, sid), magic), magic)
+        let a0 = std.simd.i32x8.to_array(std.simd.f32x8.to_i32(r0))
+        let a1 = std.simd.i32x8.to_array(std.simd.f32x8.to_i32(r1))
+        let a2 = std.simd.i32x8.to_array(std.simd.f32x8.to_i32(r2))
+        let a3 = std.simd.i32x8.to_array(std.simd.f32x8.to_i32(r3))
+        let o = qo + b * 32
+        let qv = std.simd.i8x32.from_array([
+            a0[0].to_i8(), a0[1].to_i8(), a0[2].to_i8(), a0[3].to_i8(),
+            a0[4].to_i8(), a0[5].to_i8(), a0[6].to_i8(), a0[7].to_i8(),
+            a1[0].to_i8(), a1[1].to_i8(), a1[2].to_i8(), a1[3].to_i8(),
+            a1[4].to_i8(), a1[5].to_i8(), a1[6].to_i8(), a1[7].to_i8(),
+            a2[0].to_i8(), a2[1].to_i8(), a2[2].to_i8(), a2[3].to_i8(),
+            a2[4].to_i8(), a2[5].to_i8(), a2[6].to_i8(), a2[7].to_i8(),
+            a3[0].to_i8(), a3[1].to_i8(), a3[2].to_i8(), a3[3].to_i8(),
+            a3[4].to_i8(), a3[5].to_i8(), a3[6].to_i8(), a3[7].to_i8(),
+        ])
+        let qp = std.ffi.MutPtr.from_raw<simd<i8, 32>>(qba + o)
+        qp.write_at(0, qv)
+        let cb = sbase + 16 + b * 8
+        st_f32(sa + cb * 4, ((a0[0] + a0[1] + a0[2] + a0[3]) * 128).to_f32())
+        st_f32(sa + (cb + 1) * 4, ((a0[4] + a0[5] + a0[6] + a0[7]) * 128).to_f32())
+        st_f32(sa + (cb + 2) * 4, ((a1[0] + a1[1] + a1[2] + a1[3]) * 128).to_f32())
+        st_f32(sa + (cb + 3) * 4, ((a1[4] + a1[5] + a1[6] + a1[7]) * 128).to_f32())
+        st_f32(sa + (cb + 4) * 4, ((a2[0] + a2[1] + a2[2] + a2[3]) * 128).to_f32())
+        st_f32(sa + (cb + 5) * 4, ((a2[4] + a2[5] + a2[6] + a2[7]) * 128).to_f32())
+        st_f32(sa + (cb + 6) * 4, ((a3[0] + a3[1] + a3[2] + a3[3]) * 128).to_f32())
+        st_f32(sa + (cb + 7) * 4, ((a3[4] + a3[5] + a3[6] + a3[7]) * 128).to_f32())
+        b += 1
+    }
+}
+
+@overflow(wrap)
+fn attn_kv_all(sa: u64, qkv_o: u64, layer: u64, pos0: u64, t_len: u64) needs { std.Unsafe } {
+    let kbase = SC_KV + layer * 32768
+    let vbase = kbase + 16384
+    let t: u64 = 0
+    while t < t_len {
+        let pos = pos0 + t
+        let qb = qkv_o + t * 384
+        let j: u64 = 0
+        while j < 256 {
+            st_f32(sa + (qb + j) * 4, ld_f32(sa + (qb + j) * 4).to_f16().to_f32())
+            j += 1
+        }
+        j = 0
+        while j < 64 {
+            let kf = ld_f32(sa + (qb + 256 + j) * 4).to_f16().to_f32()
+            st_f32(sa + (kbase + pos * 64 + j) * 4, kf)
+            let kvh = j >> 5
+            let dd = j & 31
+            let vf = ld_f32(sa + (qb + 320 + j) * 4).to_f16().to_f32()
+            st_f32(sa + (vbase + kvh * 8192 + dd * 256 + pos) * 4, vf)
+            j += 1
+        }
+        let n_kv = ((pos + 16) / 16) * 16
+        let pp = pos + 1
+        while pp < n_kv {
+            j = 0
+            while j < 64 {
+                let kvh = j >> 5
+                let dd = j & 31
+                st_f32(sa + (vbase + kvh * 8192 + dd * 256 + pp) * 4, 0.0)
+                j += 1
+            }
+            pp += 1
+        }
+        t += 1
+    }
+}
+
+@overflow(wrap)
+fn attn_head(sa: u64, qkv_o: u64, layer: u64, pos: u64, t: u64, h: u64,
+             att_o: u64, wid: u64) needs { std.Unsafe } {
+    let kbase = SC_KV + layer * 32768
+    let vbase = kbase + 16384
+    let qb = qkv_o + t * 384
+    let kvh = h / 4
+    let qoff = qb + h * 32
+    let koff = kbase + kvh * 32
+    let sb = sa + (SC_ATT_SCORES + wid * 256) * 4
+    let scale = 1.0 / std.f32.sqrt(32.0)
+    let n_kv = ((pos + 16) / 16) * 16
+    let qa = sa + qoff * 4
+    let q0 = ld_f32x8(qa)
+    let q1 = ld_f32x8(qa + 32)
+    let q2 = ld_f32x8(qa + 64)
+    let q3 = ld_f32x8(qa + 96)
+    let zero = std.simd.f32x8.splat(0.0)
+    let s: u64 = 0
+    while s <= pos {
+        let ka = sa + (koff + s * 64) * 4
+        let lo = std.simd.f32x8.fma(q0, ld_f32x8(ka), zero)
+        let hi = std.simd.f32x8.fma(q1, ld_f32x8(ka + 32), zero)
+        let lo2 = std.simd.f32x8.fma(q2, ld_f32x8(ka + 64), lo)
+        let hi2 = std.simd.f32x8.fma(q3, ld_f32x8(ka + 96), hi)
+        st_f32(sb + s * 4, hsum16_simd(lo2, hi2) * scale)
+        s += 1
+    }
+    let mx = ld_f32(sb)
+    s = 1
+    while s <= pos {
+        let v = ld_f32(sb + s * 4)
+        if v > mx { mx = v }
+        s += 1
+    }
+    let sum: f64 = 0.0
+    let cstart: u64 = 0
+    while cstart < n_kv {
+        let s2: u64 = cstart
+        while s2 < cstart + 16 {
+            if s2 <= pos {
+                st_f32(sb + s2 * 4, exp_llama(ld_f32(sb + s2 * 4) - mx))
+            } else {
+                st_f32(sb + s2 * 4, 0.0)
+            }
+            s2 += 1
+        }
+        let lo = ld_f32x8(sb + cstart * 4)
+        let hi = ld_f32x8(sb + (cstart + 8) * 4)
+        sum += hsum16_simd(lo, hi).to_f64()
+        cstart += 16
+    }
+    let inv = (1.0 / sum).to_f32()
+    s = 0
+    while s < n_kv {
+        st_f32(sb + s * 4, (ld_f32(sb + s * 4) * inv).to_f16().to_f32())
+        s += 1
+    }
+    let dg: u64 = 0
+    while dg < 32 {
+        let lo0 = std.simd.f32x8.splat(0.0)
+        let hi0 = std.simd.f32x8.splat(0.0)
+        let lo1 = std.simd.f32x8.splat(0.0)
+        let hi1 = std.simd.f32x8.splat(0.0)
+        let lo2 = std.simd.f32x8.splat(0.0)
+        let hi2 = std.simd.f32x8.splat(0.0)
+        let lo3 = std.simd.f32x8.splat(0.0)
+        let hi3 = std.simd.f32x8.splat(0.0)
+        let b0 = sa + (vbase + kvh * 8192 + dg * 256) * 4
+        let b1 = sa + (vbase + kvh * 8192 + (dg + 1) * 256) * 4
+        let b2 = sa + (vbase + kvh * 8192 + (dg + 2) * 256) * 4
+        let b3 = sa + (vbase + kvh * 8192 + (dg + 3) * 256) * 4
+        let cstart: u64 = 0
+        while cstart < n_kv {
+            let slo = ld_f32x8(sb + cstart * 4)
+            let shi = ld_f32x8(sb + (cstart + 8) * 4)
+            lo0 = std.simd.f32x8.fma(ld_f32x8(b0 + cstart * 4), slo, lo0)
+            hi0 = std.simd.f32x8.fma(ld_f32x8(b0 + (cstart + 8) * 4), shi, hi0)
+            lo1 = std.simd.f32x8.fma(ld_f32x8(b1 + cstart * 4), slo, lo1)
+            hi1 = std.simd.f32x8.fma(ld_f32x8(b1 + (cstart + 8) * 4), shi, hi1)
+            lo2 = std.simd.f32x8.fma(ld_f32x8(b2 + cstart * 4), slo, lo2)
+            hi2 = std.simd.f32x8.fma(ld_f32x8(b2 + (cstart + 8) * 4), shi, hi2)
+            lo3 = std.simd.f32x8.fma(ld_f32x8(b3 + cstart * 4), slo, lo3)
+            hi3 = std.simd.f32x8.fma(ld_f32x8(b3 + (cstart + 8) * 4), shi, hi3)
+            cstart += 16
+        }
+        let ao = sa + (att_o + t * 256 + h * 32 + dg) * 4
+        st_f32(ao, hsum16_simd(lo0, hi0))
+        st_f32(ao + 4, hsum16_simd(lo1, hi1))
+        st_f32(ao + 8, hsum16_simd(lo2, hi2))
+        st_f32(ao + 12, hsum16_simd(lo3, hi3))
+        dg += 4
+    }
+}
+
+@overflow(wrap)
+fn silu_part(sa: u64, tk: u64, act_base: u64, part: u64) needs { std.Unsafe, CLibM } {
+    let go = SC_GU + tk * 1024
+    let ao = act_base + tk * 512
+    let start = part * 128
+    let i: u64 = 0
+    while i < 128 {
+        let g = ld_f32(sa + (go + start + i) * 4)
+        let u = ld_f32(sa + (go + 512 + start + i) * 4)
+        st_f32(sa + (ao + start + i) * 4, (g / (1.0 + CLibM.expf(-g))) * u)
+        i += 1
+    }
+}
+
+@overflow(wrap)
+fn update_res_tok(sa: u64, write_o: u64, branch_o: u64, t: u64) needs { std.Unsafe } {
+    let ro = SC_RES + t * 1024
+    let bo = branch_o + t * 256
+    let s: u64 = 0
+    while s < 4 {
+        let w = ld_f32(sa + (write_o + t * 4 + s) * 4)
+        let vw = std.simd.f32x8.splat(w)
+        let d: u64 = 0
+        while d < 256 {
+            let rv = ld_f32x8(sa + (ro + s * 256 + d) * 4)
+            let bv = ld_f32x8(sa + (bo + d) * 4)
+            let ov = std.simd.f32x8.fma(vw, bv, rv)
+            st_f32x8(sa + (ro + s * 256 + d) * 4, ov)
+            d += 8
+        }
+        s += 1
+    }
+}

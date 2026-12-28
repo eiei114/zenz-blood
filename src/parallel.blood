@@ -1,0 +1,331 @@
+namespace mochi_zenz
+
+// Per-call worker pool. Workers are spawned at the start of zenz3_generate and
+// joined before it returns. An operation publishes its arguments under a mutex
+// and an epoch in the high 32 bits of the chunk counter; chunk claims and
+// completions use CAS loops tagged with that epoch, so a late worker can never
+// claim a chunk for a stale task.
+
+@derive(Copy)
+struct Task {
+    op: u64
+    p0: u64
+    p1: u64
+    p2: u64
+    p3: u64
+    p4: u64
+    p5: u64
+    p6: u64
+    p7: u64
+}
+
+@derive(Copy)
+struct Slot {
+    epoch: u64
+    task: Task
+    total: u64
+}
+
+@derive(Copy)
+struct Claim {
+    chunk: u64
+    ok: bool
+}
+
+struct Ctx {
+    slot: Shared<Mutex<Slot>>
+    next: Shared<Atomic<u64>>
+    done: Shared<Atomic<u64>>
+    stop: Shared<Atomic<u64>>
+    q_addr: u64
+    f_addr: u64
+    scratch_addr: u64
+    qbuf_addr: u64
+    id: u64
+    active: bool
+    nworkers: u64
+    wake_ch: Shared<std.sync.Channel<u64>>
+    wake_tx: Shared<std.sync.Sink<u64>>
+}
+
+shareable extern service Raw {
+    fn run_task(op: u64, chunk: u64, wid: u64, qa: u64, fa: u64, qba: u64, sa: u64,
+                p0: u64, p1: u64, p2: u64, p3: u64,
+                p4: u64, p5: u64, p6: u64, p7: u64) -> u64 = "zenz3_run_task"
+    fn yield_now() -> i32 = "sched_yield"
+}
+
+fn empty_task() -> Task {
+    return Task { op: 0, p0: 0, p1: 0, p2: 0, p3: 0, p4: 0, p5: 0, p6: 0, p7: 0 }
+}
+
+fn release_ctx(move c: Ctx) {
+    Shared.release_mutex(move c.slot)
+    Shared.release_atomic(move c.next)
+    Shared.release_atomic(move c.done)
+    Shared.release_atomic(move c.stop)
+    Shared.release_with(move c.wake_tx, { move s => std.sync.Sink.release(move s) })
+    Shared.release_with(move c.wake_ch, { move ch => std.sync.Channel.release(move ch) })
+}
+
+@inline
+fn run_chunk(c: Ctx, t: Task, chunk: u64) needs { Raw } {
+    let _ = Raw.run_task(t.op, chunk, c.id, c.q_addr, c.f_addr, c.qbuf_addr, c.scratch_addr,
+                         t.p0, t.p1, t.p2, t.p3, t.p4, t.p5, t.p6, t.p7)
+}
+
+fn claim_chunk(n: Shared<Atomic<u64>>, e: u64, total: u64) -> Claim {
+    return n.with { a =>
+        let ok = false
+        let chunk: u64 = 0
+        let retry = true
+        while retry {
+            let v = a.load(std.sync.Ordering.Acquire)
+            if (v >> 32) != e {
+                retry = false
+            } else {
+                let c = v & 4294967295
+                if c >= total {
+                    retry = false
+                } else {
+                    let (_, won) = a.compare_exchange(v, v + 1, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+                    if won {
+                        ok = true
+                        chunk = c
+                        retry = false
+                    }
+                }
+            }
+        }
+        Claim { chunk: chunk, ok: ok }
+    }
+}
+
+fn finish_chunk(d: Shared<Atomic<u64>>, e: u64) {
+    d.with { a =>
+        let fin = false
+        while !fin {
+            let v = a.load(std.sync.Ordering.Acquire)
+            if (v >> 32) != e {
+                fin = true
+            } else {
+                let (_, won) = a.compare_exchange(v, v + 1, std.sync.Ordering.Release, std.sync.Ordering.Acquire)
+                if won { fin = true }
+            }
+        }
+    }
+}
+
+fn wake_workers(c: Ctx) {
+    let i: u64 = 0
+    while i < c.nworkers {
+        let _ = c.wake_tx.with { s => s.try_send(1u64) }
+        i += 1
+    }
+}
+
+fn worker_main(move c: Ctx) -> u64 needs { Raw } {
+    loop (seen: u64 = 0, spins: u64 = 0) {
+        let st = c.stop.with { a => a.load(std.sync.Ordering.Acquire) }
+        if st != 0 { break }
+        let v = c.next.with { a => a.load(std.sync.Ordering.Acquire) }
+        let e = v >> 32
+        if e == seen {
+            if spins < 20000 { continue(seen, spins + 1) }
+            let _ = c.wake_ch.with { ch => ch.with_receiver { rx => rx.recv_timeout(5000000) } }
+            continue(seen, 0)
+        }
+        let slot = c.slot.with_mutex { s => Slot { epoch: s.epoch, task: s.task, total: s.total } }
+        if slot.epoch == e {
+            loop {
+                let cl = claim_chunk(c.next, e, slot.total)
+                if !cl.ok { break }
+                run_chunk(c, slot.task, cl.chunk)
+                finish_chunk(c.done, e)
+            }
+        }
+        continue(e, 0)
+    }
+    release_ctx(move c)
+    return 1
+}
+
+fn pool_run(c: Ctx, t: Task, total: u64) needs { Raw } {
+    if total == 0 { return }
+    if !c.active || total == 1 {
+        let ch: u64 = 0
+        while ch < total {
+            run_chunk(c, t, ch)
+            ch += 1
+        }
+        return
+    }
+    let old = c.next.with { a => a.load(std.sync.Ordering.Relaxed) }
+    let e = (old >> 32) + 1
+    c.done.with { a => a.store(e << 32, std.sync.Ordering.Relaxed) }
+    c.slot.with_mutex { s => {
+        s.epoch = e
+        s.task = t
+        s.total = total
+    } }
+    c.next.with { a => a.store(e << 32, std.sync.Ordering.Release) }
+    wake_workers(c)
+    loop {
+        let cl = claim_chunk(c.next, e, total)
+        if !cl.ok { break }
+        run_chunk(c, t, cl.chunk)
+        finish_chunk(c.done, e)
+    }
+    loop (spins: u64 = 0) {
+        let d = c.done.with { a => a.load(std.sync.Ordering.Acquire) }
+        if (d >> 32) == e && (d & 4294967295) >= total { break }
+        if spins < 2000 { continue(spins + 1) }
+        Raw.yield_now()
+        continue(0)
+    }
+}
+
+fn pool_gemm_k256(c: Ctx, mut scratch: [f32], toks: [u64], ntok: u64,
+                  nout: u64, wqo: u64, wso: u64, out_base: u64, ostride: u64) needs { Raw } {
+    let i: u64 = 0
+    while i < ntok {
+        scratch[SC_TOK_LIST + i] = std.f32.from_bits(toks[i].to_u32())
+        i += 1
+    }
+    let chunk_rows: u64 = 32
+    let total = (nout + chunk_rows - 1) / chunk_rows
+    let t = Task { op: 1, p0: c.scratch_addr + SC_TOK_LIST * 4, p1: ntok, p2: nout,
+                   p3: wqo, p4: wso, p5: out_base, p6: ostride, p7: chunk_rows }
+    pool_run(c, t, total)
+}
+
+fn pool_gemm_k512(c: Ctx, mut scratch: [f32], toks: [u64], ntok: u64,
+                  nout: u64, wqo: u64, wso: u64, out_base: u64, ostride: u64) needs { Raw } {
+    let i: u64 = 0
+    while i < ntok {
+        scratch[SC_TOK_LIST + i] = std.f32.from_bits(toks[i].to_u32())
+        i += 1
+    }
+    let chunk_rows: u64 = 32
+    let total = (nout + chunk_rows - 1) / chunk_rows
+    let t = Task { op: 2, p0: c.scratch_addr + SC_TOK_LIST * 4, p1: ntok, p2: nout,
+                   p3: wqo, p4: wso, p5: out_base, p6: ostride, p7: chunk_rows }
+    pool_run(c, t, total)
+}
+
+fn pool_lm_head(c: Ctx, scratch: [f32], aq0: u64, s0: u64, nout: u64) -> i32 needs { Raw } {
+    let chunk_rows: u64 = 128
+    let total = (nout + chunk_rows - 1) / chunk_rows
+    let t = Task { op: 3, p0: nout, p1: aq0, p2: s0, p3: 0, p4: 0, p5: chunk_rows, p6: 0, p7: 0 }
+    pool_run(c, t, total)
+    let bestv = std.f32.from_bits(0xff800000)
+    let best: u64 = 0
+    let ch: u64 = 0
+    while ch < total {
+        let v = scratch[SC_ARGMAX + ch * 2]
+        if v > bestv {
+            bestv = v
+            best = std.f32.to_bits(scratch[SC_ARGMAX + ch * 2 + 1]).to_u64()
+        }
+        ch += 1
+    }
+    return best.to_i32()
+}
+
+fn pool_router(c: Ctx, t_len: u64, reso: u64, rw: u64, rb: u64,
+               hidden_o: u64, write_o: u64) needs { Raw } {
+    let t = Task { op: 4, p0: reso, p1: rw, p2: rb, p3: t_len, p4: hidden_o, p5: write_o, p6: 0, p7: 0 }
+    pool_run(c, t, t_len)
+}
+
+fn pool_quantize(c: Ctx, xo: u64, xstride: u64, k: u64, ntok: u64) needs { Raw } {
+    let t = Task { op: 5, p0: xo, p1: xstride, p2: k, p3: ntok, p4: 0, p5: 0, p6: 0, p7: 0 }
+    pool_run(c, t, ntok)
+}
+
+fn pool_quantize_list(c: Ctx, xo: u64, xstride: u64, k: u64, ntok: u64) needs { Raw } {
+    let t = Task { op: 11, p0: c.scratch_addr + SC_TOK_LIST * 4, p1: xo, p2: xstride, p3: k,
+                   p4: 0, p5: 0, p6: 0, p7: 0 }
+    pool_run(c, t, ntok)
+}
+
+fn pool_rms(c: Ctx, xo: u64, wo: u64, oo: u64, t_len: u64) needs { Raw } {
+    let t = Task { op: 8, p0: xo, p1: wo, p2: oo, p3: t_len, p4: 0, p5: 0, p6: 0, p7: 0 }
+    pool_run(c, t, t_len)
+}
+
+fn pool_attention(c: Ctx, qkv_o: u64, layer: u64, pos0: u64, t_len: u64,
+                  att_o: u64) needs { Raw } {
+    let kv = Task { op: 6, p0: qkv_o, p1: layer, p2: pos0, p3: t_len, p4: 0, p5: 0, p6: 0, p7: 0 }
+    pool_run(c, kv, 1)
+    let t = Task { op: 7, p0: qkv_o, p1: layer, p2: pos0, p3: t_len, p4: att_o, p5: 0, p6: 0, p7: 0 }
+    pool_run(c, t, t_len * 8)
+}
+
+fn pool_silu(c: Ctx, ntok: u64, act_base: u64) needs { Raw } {
+    let t = Task { op: 9, p0: c.scratch_addr + SC_TOK_LIST * 4, p1: ntok, p2: act_base, p3: 4,
+                   p4: 0, p5: 0, p6: 0, p7: 0 }
+    pool_run(c, t, ntok * 4)
+}
+
+fn pool_update(c: Ctx, write_o: u64, branch_o: u64, t_len: u64) needs { Raw } {
+    let t = Task { op: 10, p0: write_o, p1: branch_o, p2: t_len, p3: 0, p4: 0, p5: 0, p6: 0, p7: 0 }
+    pool_run(c, t, t_len)
+}
+
+fn new_ctx(q_addr: u64, f_addr: u64, scratch_addr: u64, qbuf_addr: u64, id: u64,
+           move wake_ch: std.sync.Channel<u64>, move wake_tx: std.sync.Sink<u64>, nworkers: u64) -> Ctx {
+    return Ctx {
+        slot: Shared.new_mutex(Slot { epoch: 0, task: empty_task(), total: 0 })
+        next: Shared.new_atomic<u64>(0)
+        done: Shared.new_atomic<u64>(0)
+        stop: Shared.new_atomic<u64>(0)
+        q_addr: q_addr
+        f_addr: f_addr
+        scratch_addr: scratch_addr
+        qbuf_addr: qbuf_addr
+        id: id
+        active: false
+        nworkers: nworkers
+        wake_ch: Shared.new(move wake_ch)
+        wake_tx: Shared.new(move wake_tx)
+    }
+}
+
+fn try_spawn_workers(c: Ctx, n: u64, mut threads: Vec<std.sys.Thread<u64>>) -> bool needs { Raw, std.sys.Threads } {
+    let i: u64 = 0
+    while i < n {
+        let w = Ctx {
+            slot: c.slot.share()
+            next: c.next.share()
+            done: c.done.share()
+            stop: c.stop.share()
+            q_addr: c.q_addr
+            f_addr: c.f_addr
+            scratch_addr: c.scratch_addr
+            qbuf_addr: c.qbuf_addr
+            id: i
+            active: true
+            nworkers: c.nworkers
+            wake_ch: c.wake_ch.share()
+            wake_tx: c.wake_tx.share()
+        }
+        let r = std.sys.Thread.spawn(move w, std.sys.Thread.Options{}, worker_main)
+        match move r {
+            .Ok(t) => { threads.push_linear(move t) }
+            .Err(e) => {
+                release_ctx(move e.arg)
+                c.stop.with { a => a.store(1u64, std.sync.Ordering.Release) }
+                return false
+            }
+        }
+        i += 1
+    }
+    return true
+}
+
+fn stop_and_join(c: Ctx, move threads: Vec<std.sys.Thread<u64>>) {
+    c.stop.with { a => a.store(1u64, std.sync.Ordering.Release) }
+    wake_workers(c)
+    std.Vec.drain_with(move threads, { move t => { let _ = std.sys.Thread.join(move t) } })
+}

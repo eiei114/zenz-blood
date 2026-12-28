@@ -1,0 +1,9 @@
+{
+  global:
+    zenz3_sizes;
+    zenz3_init;
+    zenz3_tokenize;
+    zenz3_detokenize;
+    zenz3_generate;
+  local: *;
+};

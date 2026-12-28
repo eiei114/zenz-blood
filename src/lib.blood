@@ -1,0 +1,1096 @@
+namespace mochi_zenz
+
+extern service CLibM {
+    fn expf(x: f32) -> f32 = "expf"
+    fn powf(x: f32, y: f32) -> f32 = "powf"
+    fn cosf(x: f32) -> f32 = "cosf"
+    fn sinf(x: f32) -> f32 = "sinf"
+    fn memchr_u8(@ptr s: [u8], c: i32, n: u64) -> u64 = "memchr"
+    fn memchr_f32(@ptr s: [f32], c: i32, n: u64) -> u64 = "memchr"
+    fn memchr_i8(@ptr s: [i8], c: i32, n: u64) -> u64 = "memchr"
+}
+
+// ---------- little-endian readers / GGUF ----------
+
+@overflow(wrap)
+fn rd_u16(b: [u8], p: u64) -> u32 {
+    return b[p].to_u32() | (b[p + 1].to_u32() << 8)
+}
+
+@overflow(wrap)
+fn rd_u32(b: [u8], p: u64) -> u32 {
+    return b[p].to_u32() | (b[p + 1].to_u32() << 8) | (b[p + 2].to_u32() << 16) | (b[p + 3].to_u32() << 24)
+}
+
+@overflow(wrap)
+fn rd_u64(b: [u8], p: u64) -> u64 {
+    let lo = rd_u32(b, p).to_u64()
+    let hi = rd_u32(b, p + 4).to_u64()
+    return lo | (hi << 32)
+}
+
+fn f16_to_f32(h: u32) -> f32 {
+    let sign = (h >> 15) & 1
+    let exp = (h >> 10) & 31
+    let mant = h & 1023
+    if exp == 0 {
+        if mant == 0 { return 0.0 }
+        let v = mant.to_f32() * 0.000000059604644775390625
+        if sign != 0 { return -v }
+        return v
+    }
+    if exp == 31 {
+        let bits = (sign << 31) | 2143289344 | (mant << 13)
+        return std.f32.from_bits(bits)
+    }
+    let bits = (sign << 31) | ((exp + 112) << 23) | (mant << 13)
+    return std.f32.from_bits(bits)
+}
+
+@overflow(wrap)
+fn skip_value(b: [u8], p: u64, typ: u32, depth: u32) -> u64 {
+    let len = b.len()
+    if p > len || depth > 8 { return len + 1 }
+    if typ == 8 {
+        if len - p < 8 { return len + 1 }
+        let n = rd_u64(b, p)
+        if n > len - (p + 8) { return len + 1 }
+        return p + 8 + n
+    }
+    if typ == 9 {
+        if len - p < 12 { return len + 1 }
+        let et = rd_u32(b, p)
+        let cnt = rd_u64(b, p + 4)
+        if cnt > len { return len + 1 }
+        let q = p + 12
+        let i: u64 = 0
+        while i < cnt {
+            if q > len { return len + 1 }
+            q = skip_value(b, q, et, depth + 1)
+            i += 1
+        }
+        return q
+    }
+    let sz: u64 = 0
+    if typ == 0 || typ == 1 || typ == 7 { sz = 1 }
+    else if typ == 2 || typ == 3 { sz = 2 }
+    else if typ == 4 || typ == 5 || typ == 6 { sz = 4 }
+    else if typ == 10 || typ == 11 || typ == 12 { sz = 8 }
+    if sz == 0 || len - p < sz { return len + 1 }
+    return p + sz
+}
+
+@overflow(wrap)
+fn dims_product(gguf: [u8], p: u64, nd: u64, glen: u64) -> u64 {
+    let prod: u64 = 1
+    let i: u64 = 0
+    while i < nd {
+        let d = rd_u64(gguf, p + i * 8)
+        if d == 0 || prod > glen / d { return 0 }
+        prod *= d
+        i += 1
+    }
+    return prod
+}
+
+// data_start == 0: first pass, validate names/types/shapes and record toff + 1.
+// Otherwise: second pass, validate every tensor payload against gguf_len and
+// replace the recorded value with the absolute payload offset.
+@overflow(wrap)
+fn scan_tensors(gguf: [u8], start: u64, data_start: u64, mut layout: [u64]) -> u64 {
+    let len = gguf.len()
+    let tensor_count = rd_u64(gguf, 8)
+    let pos: u64 = start
+    let ti: u64 = 0
+    while ti < tensor_count {
+        if pos > len || len - pos < 8 { return 0 }
+        let nlen = rd_u64(gguf, pos)
+        pos += 8
+        if nlen > len - pos { return 0 }
+        let ns = pos
+        let ne = pos + nlen
+        pos = ne
+        if len - pos < 4 { return 0 }
+        let nd = rd_u32(gguf, pos).to_u64()
+        pos += 4
+        if nd == 0 || nd > 4 || len - pos < nd * 8 { return 0 }
+        let dims_p = pos
+        pos += nd * 8
+        if len - pos < 12 { return 0 }
+        let typ = rd_u32(gguf, pos)
+        pos += 4
+        let toff = rd_u64(gguf, pos)
+        pos += 8
+        let prod = dims_product(gguf, dims_p, nd, len)
+        if prod == 0 { return 0 }
+        let slot = tensor_slot(gguf[ns..ne])
+        if slot < 0 { return 0 }
+        let s = slot.to_u64()
+        if data_start == 0 {
+            if layout[s] != 0 { return 0 }
+            if typ.to_u64() != SLOT_TYPE[s] || nd != SLOT_ND[s] || prod != SLOT_COUNT[s] { return 0 }
+            if rd_u64(gguf, dims_p) != SLOT_D0[s] { return 0 }
+            if nd >= 2 && rd_u64(gguf, dims_p + 8) != SLOT_D1[s] { return 0 }
+            if nd >= 3 && rd_u64(gguf, dims_p + 16) != SLOT_D2[s] { return 0 }
+            if toff == 18446744073709551615 { return 0 }
+            layout[s] = toff + 1
+        } else {
+            if layout[s] == 0 { return 0 }
+            if toff > len - data_start { return 0 }
+            let src = data_start + toff
+            if SLOT_BYTES[s] > len - src { return 0 }
+            layout[s] = src
+        }
+        ti += 1
+    }
+    return pos
+}
+
+@overflow(wrap)
+fn parse_tensors(gguf: [u8], mut layout: [u64]) -> u64 {
+    let i: u64 = 0
+    while i < N_SLOTS { layout[i] = 0; i += 1 }
+    let len = gguf.len()
+    if len < 24 || gguf[0] != 71 || gguf[1] != 71 || gguf[2] != 85 || gguf[3] != 70 { return 0 }
+    let tensor_count = rd_u64(gguf, 8)
+    let kv_count = rd_u64(gguf, 16)
+    if tensor_count != N_SLOTS || kv_count > len / 8 { return 0 }
+    let pos: u64 = 24
+    let ki: u64 = 0
+    while ki < kv_count {
+        if pos > len || len - pos < 8 { return 0 }
+        let klen = rd_u64(gguf, pos)
+        pos += 8
+        if klen > len - pos { return 0 }
+        pos += klen
+        if len - pos < 4 { return 0 }
+        let typ = rd_u32(gguf, pos)
+        pos += 4
+        pos = skip_value(gguf, pos, typ, 0)
+        if pos > len { return 0 }
+        ki += 1
+    }
+    let end = scan_tensors(gguf, pos, 0, mut layout)
+    if end == 0 || end > len { return 0 }
+    let data_start = ((end + 31) / 32) * 32
+    if data_start > len { return 0 }
+    if scan_tensors(gguf, pos, data_start, mut layout) == 0 { return 0 }
+    let j: u64 = 0
+    while j < N_SLOTS {
+        if layout[j] == 0 { return 0 }
+        j += 1
+    }
+    return data_start
+}
+
+// ---------- tokenizer tables in v ----------
+
+@overflow(wrap)
+fn key_hash(key: u64) -> u64 {
+    return ((key * 11400714819323198485) >> 50) & V_HASH_MASK
+}
+
+@overflow(wrap)
+fn pack_key_slice(s: [u8], start: u64, len: u64) -> u64 {
+    let key: u64 = 0
+    let i: u64 = 0
+    while i < len {
+        key |= s[start + i].to_u64() << (i * 8)
+        i += 1
+    }
+    return key | (len << 40)
+}
+
+@overflow(wrap)
+fn pack_key_buf(s: [u8], len: u64) -> u64 {
+    let key: u64 = 0
+    let i: u64 = 0
+    while i < len {
+        key |= s[i].to_u64() << (i * 8)
+        i += 1
+    }
+    return key | (len << 40)
+}
+
+@overflow(wrap)
+fn hash_lookup(v: [u32], key: u64) -> u64 {
+    let lo = (key & 4294967295).to_u32()
+    let hi = (key >> 32).to_u32()
+    let slot = key_hash(key)
+    let i: u64 = 0
+    while i < V_HASH_SLOTS {
+        let base = V_HASH_OFF + slot * 4
+        let id = v[base + 2]
+        if id == 4294967295 { return V_HASH_SLOTS }
+        if v[base] == lo && v[base + 1] == hi { return slot }
+        slot = (slot + 1) & V_HASH_MASK
+        i += 1
+    }
+    return V_HASH_SLOTS
+}
+
+@overflow(wrap)
+fn hash_insert(mut v: [u32], key: u64, id: u32) -> u64 {
+    let lo = (key & 4294967295).to_u32()
+    let hi = (key >> 32).to_u32()
+    let slot = key_hash(key)
+    let i: u64 = 0
+    while i < V_HASH_SLOTS {
+        let base = V_HASH_OFF + slot * 4
+        if v[base + 2] == 4294967295 {
+            v[base] = lo
+            v[base + 1] = hi
+            v[base + 2] = id
+            v[base + 3] = 4294967295
+            return slot
+        }
+        slot = (slot + 1) & V_HASH_MASK
+        i += 1
+    }
+    return V_HASH_SLOTS
+}
+
+@overflow(wrap)
+fn gpt2_decode(s: [u8], mut out: [u8]) -> u64 {
+    let n = s.len()
+    let i: u64 = 0
+    let o: u64 = 0
+    while i < n {
+        let b0 = s[i].to_u32()
+        let cp: u32 = 0
+        let w: u64 = 1
+        if b0 < 128 {
+            cp = b0
+        } else if (b0 & 224) == 192 && i + 1 < n {
+            let b1 = s[i + 1].to_u32()
+            cp = ((b0 & 31) << 6) | (b1 & 63)
+            w = 2
+        } else if (b0 & 240) == 224 && i + 2 < n {
+            let b1 = s[i + 1].to_u32()
+            let b2 = s[i + 2].to_u32()
+            cp = ((b0 & 15) << 12) | ((b1 & 63) << 6) | (b2 & 63)
+            w = 3
+        } else {
+            return 0
+        }
+        if cp >= 324 || o >= out.len() { return 0 }
+        out[o] = CP2BYTE[cp]
+        o += 1
+        i += w
+    }
+    return o
+}
+
+@overflow(wrap)
+fn v_set_byte(mut v: [u32], base_word: u64, byte_index: u64, value: u8) {
+    let word_idx = base_word + (byte_index >> 2)
+    let sh = ((byte_index & 3) * 8).to_u32()
+    let mask = 255u32 << sh
+    v[word_idx] = (v[word_idx] & ~mask) | (value.to_u32() << sh)
+}
+
+fn v_get_byte(v: [u32], base_word: u64, byte_index: u64) -> u8 {
+    let word = v[base_word + (byte_index >> 2)]
+    let sh = ((byte_index & 3) * 8).to_u32()
+    return ((word >> sh) & 255).to_u8()
+}
+
+// fill == false validates the tokenizer metadata without writing to v.
+@overflow(wrap)
+fn parse_tokenizer(gguf: [u8], mut v: [u32], fill: bool) -> i32 {
+    let len = gguf.len()
+    if len < 24 || gguf[0] != 71 || gguf[1] != 71 || gguf[2] != 85 || gguf[3] != 70 { return -1 }
+    if fill && v.len() < V_LEN { return -1 }
+    let kv_count = rd_u64(gguf, 16)
+    if kv_count > 1024 || kv_count > len / 8 { return -1 }
+    if fill {
+        let s: u64 = 0
+        while s < V_HASH_SLOTS {
+            let base = V_HASH_OFF + s * 4
+            v[base] = 0
+            v[base + 1] = 0
+            v[base + 2] = 4294967295
+            v[base + 3] = 4294967295
+            s += 1
+        }
+    }
+    let blob_cap = (V_LEN - V_TOK_BLOB) * 4
+    let tok_count: u64 = 0
+    let merge_count: u64 = 0
+    let tok_seen = false
+    let merge_seen = false
+    let pos: u64 = 24
+    let ki: u64 = 0
+    while ki < kv_count {
+        if pos > len || len - pos < 8 { return -1 }
+        let klen = rd_u64(gguf, pos)
+        pos += 8
+        if klen > len - pos { return -1 }
+        let ks = pos
+        pos += klen
+        if len - pos < 4 { return -1 }
+        let typ = rd_u32(gguf, pos)
+        pos += 4
+        let is_tokens = typ == 9 && bytes_eq_str(gguf[ks..ks + klen], "tokenizer.ggml.tokens")
+        let is_merges = typ == 9 && bytes_eq_str(gguf[ks..ks + klen], "tokenizer.ggml.merges")
+        if is_tokens || is_merges {
+            if len - pos < 12 { return -1 }
+            let et = rd_u32(gguf, pos)
+            let cnt = rd_u64(gguf, pos + 4)
+            pos += 12
+            if et != 8 || cnt > len / 8 { return -1 }
+            if is_tokens {
+                if tok_seen || cnt > 6000 { return -1 }
+                tok_seen = true
+                tok_count = cnt
+                let boff: u64 = 0
+                let idx: u64 = 0
+                while idx < cnt {
+                    if len - pos < 8 { return -1 }
+                    let slen = rd_u64(gguf, pos)
+                    pos += 8
+                    if slen > len - pos { return -1 }
+                    let sl = gguf[pos..pos + slen]
+                    pos += slen
+                    let buf: [u8; 5] = [0, 0, 0, 0, 0]
+                    let dlen = gpt2_decode(sl, mut buf)
+                    if dlen == 0 || dlen > MAX_TOKEN_LEN { return -1 }
+                    if boff > blob_cap || dlen > blob_cap - boff { return -1 }
+                    if fill {
+                        let start = boff
+                        let j: u64 = 0
+                        while j < dlen {
+                            v_set_byte(mut v, V_TOK_BLOB, boff, buf[j])
+                            boff += 1
+                            j += 1
+                        }
+                        v[V_TOK_META + idx] = start.to_u32() | (dlen.to_u32() << 24)
+                        let key64 = pack_key_buf(buf, dlen)
+                        let slot = hash_insert(mut v, key64, idx.to_u32())
+                        if slot == V_HASH_SLOTS { return -1 }
+                    } else {
+                        boff += dlen
+                    }
+                    idx += 1
+                }
+            } else {
+                if merge_seen { return -1 }
+                merge_seen = true
+                merge_count = cnt
+                let idx: u64 = 0
+                while idx < cnt {
+                    if len - pos < 8 { return -1 }
+                    let slen = rd_u64(gguf, pos)
+                    pos += 8
+                    if slen > len - pos { return -1 }
+                    let sl = gguf[pos..pos + slen]
+                    pos += slen
+                    let sp: u64 = slen
+                    let j: u64 = 0
+                    while j < slen {
+                        if sl[j] == ' ' { sp = j; break }
+                        j += 1
+                    }
+                    if sp >= slen { return -1 }
+                    let lbuf: [u8; 5] = [0, 0, 0, 0, 0]
+                    let rbuf: [u8; 5] = [0, 0, 0, 0, 0]
+                    let ll = gpt2_decode(sl[0..sp], mut lbuf)
+                    let rl = gpt2_decode(sl[sp + 1..slen], mut rbuf)
+                    if ll == 0 || rl == 0 || ll + rl > MAX_TOKEN_LEN { return -1 }
+                    let key64: u64 = 0
+                    let t: u64 = 0
+                    while t < ll {
+                        key64 |= lbuf[t].to_u64() << (t * 8)
+                        t += 1
+                    }
+                    let u: u64 = 0
+                    while u < rl {
+                        key64 |= rbuf[u].to_u64() << ((ll + u) * 8)
+                        u += 1
+                    }
+                    key64 |= ((ll + rl) << 40)
+                    if fill {
+                        let slot = hash_lookup(v, key64)
+                        if slot != V_HASH_SLOTS {
+                            v[V_HASH_OFF + slot * 4 + 3] = idx.to_u32()
+                        }
+                    }
+                    idx += 1
+                }
+            }
+        } else {
+            pos = skip_value(gguf, pos, typ, 0)
+            if pos > len { return -1 }
+        }
+        ki += 1
+    }
+    if tok_count == 0 { return -1 }
+    if fill {
+        v[0] = V_MAGIC
+        v[1] = tok_count.to_u32()
+        v[2] = merge_count.to_u32()
+    }
+    return 0
+}
+
+// ---------- tokenize / detokenize ----------
+
+@overflow(wrap)
+fn tokenize_core(v: [u32], prompt: [u8], mut buf: [u32], out_cap: u64) -> i32 {
+    let n = prompt.len()
+    let i: u64 = 0
+    while i < n {
+        buf[i] = i.to_u32() | (1u32 << 24)
+        i += 1
+    }
+    let changed = true
+    while changed {
+        changed = false
+        let best_rank: u32 = 4294967295
+        let best_i: u64 = 0
+        let j: u64 = 0
+        while j + 1 < n {
+            let s1 = buf[j]
+            let s2 = buf[j + 1]
+            let st1 = (s1 & 16777215).to_u64()
+            let l1 = (s1 >> 24).to_u64()
+            let l2 = (s2 >> 24).to_u64()
+            let tot = l1 + l2
+            if tot <= MAX_TOKEN_LEN {
+                let key = pack_key_slice(prompt, st1, tot)
+                let slot = hash_lookup(v, key)
+                if slot != V_HASH_SLOTS {
+                    let rk = v[V_HASH_OFF + slot * 4 + 3]
+                    if rk != 4294967295 && rk < best_rank {
+                        best_rank = rk
+                        best_i = j
+                    }
+                }
+            }
+            j += 1
+        }
+        if best_rank != 4294967295 {
+            let s1 = buf[best_i]
+            let s2 = buf[best_i + 1]
+            let st1 = s1 & 16777215
+            let l1 = s1 >> 24
+            let l2 = s2 >> 24
+            buf[best_i] = st1 | ((l1 + l2) << 24)
+            let k = best_i + 2
+            while k < n {
+                buf[k - 1] = buf[k]
+                k += 1
+            }
+            n -= 1
+            changed = true
+        }
+    }
+    if n > out_cap { return -1 }
+    let j: u64 = 0
+    while j < n {
+        let s1 = buf[j]
+        let st1 = (s1 & 16777215).to_u64()
+        let l1 = (s1 >> 24).to_u64()
+        let key = pack_key_slice(prompt, st1, l1)
+        let slot = hash_lookup(v, key)
+        if slot == V_HASH_SLOTS {
+            buf[j] = 0
+        } else {
+            let id = v[V_HASH_OFF + slot * 4 + 2]
+            if id == 4294967295 { buf[j] = 0 } else { buf[j] = id }
+        }
+        j += 1
+    }
+    return n.to_i32() + 1
+}
+
+@export("zenz3_tokenize")
+pub fn zenz3_tokenize(_gguf: [u8], v: [u32], prompt: [u8], mut out: [u32]) -> i32 {
+    if v.len() < V_LEN || v[0] != V_MAGIC { return -1 }
+    if prompt.len() == 0 { return 1 }
+    if prompt.len() <= out.len() {
+        return tokenize_core(v, prompt, mut out, out.len())
+    }
+    let tmp = Vec.filled<u32>(prompt.len(), 0)
+    let res = tokenize_core(v, prompt, mut tmp, out.len())
+    if res <= 0 { return res }
+    let cnt = (res - 1).to_u64()
+    let i: u64 = 0
+    while i < cnt {
+        out[i] = tmp[i]
+        i += 1
+    }
+    return res
+}
+
+@export("zenz3_detokenize")
+pub fn zenz3_detokenize(_gguf: [u8], v: [u32], ids: [u32], mut out: [u8]) -> i32 {
+    if v.len() < V_LEN || v[0] != V_MAGIC { return -1 }
+    let tok_count = v[1].to_u64()
+    let outn: u64 = 0
+    let ti: u64 = 0
+    while ti < ids.len() {
+        let id = ids[ti].to_u64()
+        if id >= tok_count { return -1 }
+        let meta = v[V_TOK_META + id]
+        let off = (meta & 16777215).to_u64()
+        let slen = (meta >> 24).to_u64()
+        if slen > out.len() - outn { return -1 }
+        let j: u64 = 0
+        while j < slen {
+            out[outn + j] = v_get_byte(v, V_TOK_BLOB, off + j)
+            j += 1
+        }
+        outn += slen
+        ti += 1
+    }
+    return outn.to_i32() + 1
+}
+
+@export("zenz3_sizes")
+pub fn zenz3_sizes(gguf: [u8], mut out: [u64]) -> i32 {
+    if out.len() < 4 { return -1 }
+    let layout = Vec.filled<u64>(N_SLOTS, 0)
+    if parse_tensors(gguf, mut layout) == 0 { return -1 }
+    let dummy = Vec.filled<u32>(1, 0)
+    if parse_tokenizer(gguf, mut dummy, false) < 0 { return -1 }
+    out[0] = Q_LEN
+    out[1] = F_LEN
+    out[2] = V_LEN
+    out[3] = SCRATCH_LEN
+    return 1
+}
+
+@overflow(wrap)
+@export("zenz3_init")
+pub fn zenz3_init(gguf: [u8], mut q: [u8], mut f: [f32], mut v: [u32]) -> i32 needs { CLibM } {
+    if q.len() < Q_LEN || f.len() < F_LEN || v.len() < V_LEN { return -1 }
+    let layout = Vec.filled<u64>(N_SLOTS, 0)
+    if parse_tensors(gguf, mut layout) == 0 { return -1 }
+    let slot: u64 = 0
+    while slot < N_SLOTS {
+        let src = layout[slot]
+        let count = SLOT_COUNT[slot]
+        let kind = SLOT_KIND[slot]
+        if kind == 0 {
+            let qd = SLOT_Q[slot]
+            let sd = SLOT_S[slot]
+            let blocks = count / 32
+            let b: u64 = 0
+            while b < blocks {
+                let bo = src + b * 34
+                f[sd + b] = f16_to_f32(rd_u16(gguf, bo))
+                let j: u64 = 0
+                while j < 32 {
+                    q[qd + b * 32 + j] = gguf[bo + 2 + j] ^ 128
+                    j += 1
+                }
+                b += 1
+            }
+        } else if kind == 1 {
+            let fd = SLOT_F[slot]
+            let i: u64 = 0
+            while i < count {
+                f[fd + i] = std.f32.from_bits(rd_u32(gguf, src + i * 4))
+                i += 1
+            }
+        } else if kind == 2 {
+            let fd = SLOT_F[slot]
+            let i: u64 = 0
+            while i < count {
+                f[fd + i] = f16_to_f32(rd_u16(gguf, src + i * 2))
+                i += 1
+            }
+        } else if kind == 3 {
+            let t = if slot == ENGRAM_SLOTS[0] { 0 } else if slot == ENGRAM_SLOTS[1] { 1 } else { 2 }
+            f[ENGRAM_OFF_F + t * 2] = std.f32.from_bits((src & 4294967295).to_u32())
+            f[ENGRAM_OFF_F + t * 2 + 1] = std.f32.from_bits((src >> 32).to_u32())
+        }
+        slot += 1
+    }
+    let theta_scale = CLibM.powf(10000.0, -0.0625)
+    let pos: u64 = 0
+    while pos < 256 {
+        let theta = pos.to_f32()
+        let j: u64 = 0
+        while j < 16 {
+            let c = CLibM.cosf(theta)
+            let s = CLibM.sinf(theta)
+            let idx = F_ROPE + (pos * 16 + j) * 2
+            f[idx] = c
+            f[idx + 1] = s
+            theta *= theta_scale
+            j += 1
+        }
+        pos += 1
+    }
+    if parse_tokenizer(gguf, mut v, true) < 0 { return -1 }
+    return 1
+}
+// ---------- forward helpers ----------
+
+@inline
+fn hsum16_simd(lo: simd<f32, 8>, hi: simd<f32, 8>) -> f32 {
+    let a = std.simd.f32x8.to_array(lo)
+    let b = std.simd.f32x8.to_array(hi)
+    let y0 = a[0] + b[0]
+    let y1 = a[1] + b[1]
+    let y2 = a[2] + b[2]
+    let y3 = a[3] + b[3]
+    let y4 = a[4] + b[4]
+    let y5 = a[5] + b[5]
+    let y6 = a[6] + b[6]
+    let y7 = a[7] + b[7]
+    let x0 = y0 + y4
+    let x1 = y1 + y5
+    let x2 = y2 + y6
+    let x3 = y3 + y7
+    return (x0 + x2) + (x1 + x3)
+}
+
+@inline
+fn exp_llama(x: f32) -> f32 {
+    let r = std.f32.from_bits(0x4b400000)
+    let z = std.f32.fma(x, std.f32.from_bits(0x3fb8aa3b), r)
+    let n = z - r
+    let inner = std.f32.fma(-n, std.f32.from_bits(0x3f317200), x)
+    let b = std.f32.fma(-n, std.f32.from_bits(0x35bfbe8e), inner)
+    let u = b * b
+    let t1 = std.f32.fma(std.f32.fma(std.f32.from_bits(0x3c072010), b, std.f32.from_bits(0x3d2b9f17)), u,
+                          std.f32.fma(std.f32.from_bits(0x3e2aaf33), b, std.f32.from_bits(0x3efffedb)))
+    let j = std.f32.fma(t1, u, std.f32.fma(std.f32.from_bits(0x3f7ffff6), b, 1.0))
+    let an = std.f32.abs(n)
+    if an > 192.0 {
+        if n <= 0.0 { return 0.0 }
+        return std.f32.from_bits(0x7f800000)
+    }
+    let ni = n.to_i64()
+    if ni < -1022 { return 0.0 }
+    if ni > 1023 { return std.f32.from_bits(0x7f800000) }
+    let bits = ((ni + 1023) << 52).to_u64()
+    let pow2 = std.f64.from_bits(bits)
+    return (j.to_f64() * pow2).to_f32()
+}
+
+@inline
+@overflow(wrap)
+fn dot_f16_vec(a: [f32], ao: u64, b: [f32], bo: u64, n: u64) -> f32
+  requires n % 16 == 0 && a.len() >= ao + n && b.len() >= bo + n {
+    let lo = std.simd.f32x8.splat(0.0)
+    let hi = std.simd.f32x8.splat(0.0)
+    let i: u64 = 0
+    while i < n {
+        lo = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, ao + i), std.simd.f32x8.load_slice(b, bo + i), lo)
+        hi = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, ao + i + 8), std.simd.f32x8.load_slice(b, bo + i + 8), hi)
+        i += 16
+    }
+    return hsum16_simd(lo, hi)
+}
+
+@inline
+@overflow(wrap)
+fn hsum8_simd(v: simd<f32, 8>) -> f32 {
+    let a = std.simd.f32x8.to_array(v)
+    let y0 = a[0] + a[4]
+    let y1 = a[1] + a[5]
+    let y2 = a[2] + a[6]
+    let y3 = a[3] + a[7]
+    return (y0 + y2) + (y1 + y3)
+}
+
+@inline
+@overflow(wrap)
+fn tok_at(scratch: [f32], t: u64, lag: u64) -> u64 {
+    if lag > t { return 6000 }
+    return std.f32.to_bits(scratch[SC_TOKS + t - lag]).to_u64()
+}
+
+@inline
+@overflow(wrap)
+fn is_marker(scratch: [f32], t: u64, lag: u64) -> bool {
+    return tok_at(scratch, t, lag) == 203 && tok_at(scratch, t, lag + 1) == 120
+        && tok_at(scratch, t, lag + 2) == 172
+}
+
+@overflow(wrap)
+fn engram_slot(scratch: [f32], t: u64, want: u64) -> u64 {
+    let m0 = is_marker(scratch, t, 0)
+    let m1 = is_marker(scratch, t, 1)
+    let m2 = is_marker(scratch, t, 2)
+    let m3 = is_marker(scratch, t, 3)
+    let base = if m0 { tok_at(scratch, t, 3) } else { tok_at(scratch, t, 0) }
+    let code0 = ((base + 1) * 2654435761) & 4294967295
+    let rec0 = m0
+    let rec1 = rec0 || m1
+    let token1 = if rec1 { tok_at(scratch, t, 4) } else { tok_at(scratch, t, 1) }
+    let code1 = (code0 ^ (((token1 + 1) * 2246822519) & 4294967295)) & 4294967295
+    let mixed1 = ((code1 ^ ((code1 >> 16) & 65535)) * 2146121005) & 4294967295
+    let slot1 = (mixed1 ^ ((mixed1 >> 15) & 131071)) & 131071
+    if want == 1 { return slot1 }
+    let rec2 = rec1 || m2
+    let token2 = if rec2 { tok_at(scratch, t, 5) } else { tok_at(scratch, t, 2) }
+    let code2 = (code1 ^ (((token2 + 1) * 3266489917) & 4294967295)) & 4294967295
+    let mixed2 = ((code2 ^ ((code2 >> 16) & 65535)) * 2146121005) & 4294967295
+    let slot2 = (mixed2 ^ ((mixed2 >> 15) & 131071)) & 524287
+    if want == 2 { return slot2 }
+    let rec3 = rec2 || m3
+    let token3 = if rec3 { tok_at(scratch, t, 6) } else { tok_at(scratch, t, 3) }
+    let code3 = (code2 ^ (((token3 + 1) * 668265263) & 4294967295)) & 4294967295
+    let mixed3 = ((code3 ^ ((code3 >> 16) & 65535)) * 2146121005) & 4294967295
+    return (mixed3 ^ ((mixed3 >> 15) & 131071)) & 262143
+}
+
+@inline
+@overflow(wrap)
+fn f16_table_get(gguf: [u8], base: u64, elem: u64) -> f32 {
+    let p = base + elem * 2
+    let h = gguf[p].to_u32() | (gguf[p + 1].to_u32() << 8)
+    return f16_to_f32(h)
+}
+
+@inline
+@overflow(wrap)
+fn f_u64(f: [f32], idx: u64) -> u64 {
+    let lo = std.f32.to_bits(f[idx]).to_u64()
+    let hi = std.f32.to_bits(f[idx + 1]).to_u64()
+    return lo | (hi << 32)
+}
+
+@overflow(wrap)
+fn engram_apply(mut scratch: [f32], f: [f32], gguf: [u8], pos0: u64, t_len: u64) needs { CLibM } {
+    let t2 = f_u64(f, ENGRAM_OFF_F)
+    let t3 = f_u64(f, ENGRAM_OFF_F + 2)
+    let t4 = f_u64(f, ENGRAM_OFF_F + 4)
+    let t: u64 = 0
+    while t < t_len {
+        let pos = pos0 + t
+        let s2 = engram_slot(scratch, pos, 1)
+        let s3 = engram_slot(scratch, pos, 2)
+        let s4 = engram_slot(scratch, pos, 3)
+        let j: u64 = 0
+        while j < 32 {
+            scratch[SC_TMP + TMP_ENG_MEM + j] = f16_table_get(gguf, t2, s2 * 32 + j)
+            j += 1
+        }
+        j = 0
+        while j < 16 {
+            scratch[SC_TMP + TMP_ENG_MEM + 32 + j] = f16_table_get(gguf, t3, s3 * 16 + j)
+            scratch[SC_TMP + TMP_ENG_MEM + 48 + j] = f16_table_get(gguf, t4, s4 * 16 + j)
+            j += 1
+        }
+        let ho = SC_HIDDEN + t * 256
+        let rq = SC_TMP + TMP_FINAL_H
+        let jj: u64 = 0
+        while jj < 256 {
+            scratch[rq + jj] = scratch[ho + jj].to_f16().to_f32()
+            jj += 1
+        }
+        let o: u64 = 0
+        while o < 32 {
+            scratch[SC_TMP + TMP_ENG_Q + o] = dot_f16_vec(f, F_ENG_Q + o * 256, scratch, rq, 256)
+            scratch[SC_TMP + TMP_ENG_K + o] = dot_f16_vec(f, F_ENG_K + o * 64, scratch, SC_TMP + TMP_ENG_MEM, 64)
+            o += 1
+        }
+        o = 0
+        while o < 256 {
+            scratch[SC_TMP + TMP_ENG_V + o] = dot_f16_vec(f, F_ENG_V + o * 64, scratch, SC_TMP + TMP_ENG_MEM, 64)
+            o += 1
+        }
+        let q2: f32 = 0.0
+        let k2: f32 = 0.0
+        j = 0
+        while j < 32 {
+            let qv = scratch[SC_TMP + TMP_ENG_Q + j]
+            let kv = scratch[SC_TMP + TMP_ENG_K + j]
+            q2 += qv * qv
+            k2 += kv * kv
+            j += 1
+        }
+        let qs = 1.0 / std.f32.sqrt(q2 / 32.0 + 0.000001)
+        let ks = 1.0 / std.f32.sqrt(k2 / 32.0 + 0.000001)
+        let dt: f32 = 0.0
+        j = 0
+        while j < 32 {
+            let qv = scratch[SC_TMP + TMP_ENG_Q + j] * qs
+            let kv = scratch[SC_TMP + TMP_ENG_K + j] * ks
+            dt += qv * kv
+            j += 1
+        }
+        let s32 = std.f32.sqrt(32.0)
+        let gain = 2.0 / (1.0 + CLibM.expf(-dt / s32))
+        j = 0
+        while j < 256 {
+            scratch[ho + j] = std.f32.fma(scratch[SC_TMP + TMP_ENG_V + j], gain, scratch[ho + j])
+            j += 1
+        }
+        t += 1
+    }
+}
+
+@overflow(wrap)
+fn rope_head_at(mut scratch: [f32], base: u64, pos: u64, f: [f32]) {
+    let j: u64 = 0
+    while j < 16 {
+        let ci = F_ROPE + (pos * 16 + j) * 2
+        let c = f[ci]
+        let s = f[ci + 1]
+        let idx = base + j * 2
+        let even = scratch[idx]
+        let odd = scratch[idx + 1]
+        let t0 = odd * s
+        let t1 = odd * c
+        scratch[idx] = std.f32.fma(even, c, -t0)
+        scratch[idx + 1] = std.f32.fma(even, s, t1)
+        j += 1
+    }
+}
+
+@overflow(wrap)
+fn rope_qkv_batch(mut scratch: [f32], f: [f32], qo: u64, pos0: u64, t_len: u64) {
+    let t: u64 = 0
+    while t < t_len {
+        let pos = pos0 + t
+        let base = qo + t * 384
+        let h: u64 = 0
+        while h < 8 {
+            rope_head_at(mut scratch, base + h * 32, pos, f)
+            h += 1
+        }
+        h = 0
+        while h < 2 {
+            rope_head_at(mut scratch, base + 256 + h * 32, pos, f)
+            h += 1
+        }
+        t += 1
+    }
+}
+
+@overflow(wrap)
+fn swiglu_tokens(c: Ctx, mut scratch: [f32],
+                 toks: [u64], ntok: u64, wqo: u64, wso: u64, act_base: u64) needs { Raw } {
+    pool_gemm_k256(c, mut scratch, toks, ntok, 1024, wqo, wso, SC_GU, 1024)
+    pool_silu(c, ntok, act_base)
+}
+
+@overflow(wrap)
+fn ffn_moe(c: Ctx, f: [f32], mut scratch: [f32], layer: u64, t_len: u64) needs { Raw } {
+    let norm_o = SC_NORM
+    let act_o = SC_ACT
+    let branch_o = SC_BRANCH
+    let gate_base = GATEINP[layer]
+    let gu_q = GU_Q[layer]
+    let gu_s = GU_S[layer]
+    let dn_q = DN_Q[layer]
+    let dn_s = DN_S[layer]
+    pool_quantize(c, norm_o, 256, 256, t_len)
+    let expert: [u64; 256] = [0; 256]
+    let t: u64 = 0
+    while t < t_len {
+        let no = norm_o + t * 256
+        let rq = SC_TMP + TMP_FINAL_H
+        let jj: u64 = 0
+        while jj < 256 {
+            scratch[rq + jj] = scratch[no + jj].to_f16().to_f32()
+            jj += 1
+        }
+        let best_e: u64 = 0
+        let bestv = dot_f16_vec(f, gate_base, scratch, rq, 256)
+        let e: u64 = 1
+        while e < 8 {
+            let sc = dot_f16_vec(f, gate_base + e * 256, scratch, rq, 256)
+            if sc > bestv {
+                bestv = sc
+                best_e = e
+            }
+            e += 1
+        }
+        expert[t] = best_e
+        t += 1
+    }
+    let toks: [u64; 256] = [0; 256]
+    let e2: u64 = 0
+    while e2 < 8 {
+        let n: u64 = 0
+        t = 0
+        while t < t_len {
+            if expert[t] == e2 {
+                toks[n] = t
+                n += 1
+            }
+            t += 1
+        }
+        if n > 0 {
+            let gq = gu_q + e2 * (1024 * 256)
+            let gs = gu_s + e2 * (1024 * 8)
+            let dq = dn_q + e2 * (256 * 512)
+            let ds = dn_s + e2 * (256 * 16)
+            swiglu_tokens(c, mut scratch, toks[0..n], n, gq, gs, act_o)
+            pool_quantize_list(c, act_o, 512, 512, n)
+            pool_gemm_k512(c, mut scratch, toks[0..n], n, 256, dq, ds, branch_o, 256)
+        }
+        e2 += 1
+    }
+}
+
+@overflow(wrap)
+fn final_argmax(c: Ctx, f: [f32], mut scratch: [f32], t_len: u64) -> i32 needs { Raw } {
+    let last = SC_RES + (t_len - 1) * 1024
+    let fh = SC_TMP + TMP_FINAL_H
+    let fn_ = SC_TMP + TMP_FINAL_N
+    let d: u64 = 0
+    while d < 256 {
+        let acc: f64 = 0.0
+        let s: u64 = 0
+        while s < 4 {
+            acc += scratch[last + s * 256 + d].to_f64()
+            s += 1
+        }
+        scratch[fh + d] = acc.to_f32() * 0.25
+        d += 1
+    }
+    pool_rms(c, fh, F_OUT_NORM, fn_, 1)
+    pool_quantize(c, fn_, 256, 256, 1)
+    return pool_lm_head(c, scratch, 0, SC_QA_SCALE, 6000)
+}
+
+@overflow(wrap)
+fn forward(c: Ctx, gguf: [u8], q: [u8], f: [f32], mut scratch: [f32], mut qbuf: [i8],
+           pos0: u64, t_len: u64, want_logits: bool) -> i32 needs { CLibM, Raw } {
+    // embedding
+    let t: u64 = 0
+    while t < t_len {
+        let tok = std.f32.to_bits(scratch[SC_TOKS + pos0 + t]).to_u64()
+        let qbase = tok * 256
+        let sbase = tok * 8
+        let d: u64 = 0
+        while d < 256 {
+            let b = d >> 5
+            let sc = f[sbase + b]
+            let v = sc * (q[qbase + d].to_i32() - 128).to_f32()
+            let ro = SC_RES + t * 1024 + d
+            scratch[ro] = v
+            scratch[ro + 256] = v
+            scratch[ro + 512] = v
+            scratch[ro + 768] = v
+            d += 1
+        }
+        t += 1
+    }
+    let toks_all: [u64; 256] = [0; 256]
+    let ti: u64 = 0
+    while ti < t_len {
+        toks_all[ti] = ti
+        ti += 1
+    }
+    let layer: u64 = 0
+    while layer < 8 {
+        pool_router(c, t_len, SC_RES, ATTN_RW[layer], ATTN_RB[layer], SC_HIDDEN, SC_WRITE)
+        if layer == 1 {
+            engram_apply(mut scratch, f, gguf, pos0, t_len)
+        }
+        pool_rms(c, SC_HIDDEN, AN_NORM[layer], SC_NORM, t_len)
+        pool_quantize(c, SC_NORM, 256, 256, t_len)
+        pool_gemm_k256(c, mut scratch, toks_all[0..t_len], t_len, 384,
+                       QKV_Q[layer], QKV_S[layer], SC_QKV, 384)
+        rope_qkv_batch(mut scratch, f, SC_QKV, pos0, t_len)
+        pool_attention(c, SC_QKV, layer, pos0, t_len, SC_ATT)
+        pool_quantize(c, SC_ATT, 256, 256, t_len)
+        pool_gemm_k256(c, mut scratch, toks_all[0..t_len], t_len, 256,
+                       AOUT_Q[layer], AOUT_S[layer], SC_AOUT, 256)
+        pool_update(c, SC_WRITE, SC_AOUT, t_len)
+        pool_router(c, t_len, SC_RES, FFN_RW[layer], FFN_RB[layer], SC_HIDDEN, SC_WRITE)
+        pool_rms(c, SC_HIDDEN, FFN_NORM[layer], SC_NORM, t_len)
+        if layer == 3 || layer == 5 || layer == 7 {
+            ffn_moe(c, f, mut scratch, layer, t_len)
+        } else {
+            pool_quantize(c, SC_NORM, 256, 256, t_len)
+            swiglu_tokens(c, mut scratch, toks_all[0..t_len], t_len,
+                          GU_Q[layer], GU_S[layer], SC_ACT)
+            pool_quantize(c, SC_ACT, 512, 512, t_len)
+            pool_gemm_k512(c, mut scratch, toks_all[0..t_len], t_len, 256,
+                           DN_Q[layer], DN_S[layer], SC_BRANCH, 256)
+        }
+        pool_update(c, SC_WRITE, SC_BRANCH, t_len)
+        layer += 1
+    }
+    if want_logits {
+        return final_argmax(c, f, mut scratch, t_len)
+    }
+    return 0
+}
+
+@overflow(wrap)
+fn generate_loop(c: Ctx, gguf: [u8], q: [u8], f: [f32], mut scratch: [f32], mut qbuf: [i8],
+                 prompt: [u32], max_new: u32, mut out: [u32]) -> i32 needs { CLibM, Raw } {
+    let plen = prompt.len()
+    let i: u64 = 0
+    while i < plen {
+        scratch[SC_TOKS + i] = std.f32.from_bits(prompt[i])
+        i += 1
+    }
+    let next_tok = forward(c, gguf, q, f, mut scratch, mut qbuf, 0, plen, true)
+    if next_tok < 0 { return -1 }
+    let gen_count: u64 = 0
+    let maxn = max_new.to_u64()
+    while gen_count < maxn && plen + gen_count < 256 {
+        if next_tok == 3 { break }
+        if gen_count >= out.len() { return -1 }
+        out[gen_count] = next_tok.to_u32()
+        gen_count += 1
+        if gen_count < maxn && plen + gen_count < 256 {
+            let pos = plen + gen_count - 1
+            scratch[SC_TOKS + pos] = std.f32.from_bits(next_tok.to_u32())
+            next_tok = forward(c, gguf, q, f, mut scratch, mut qbuf, pos, 1, true)
+            if next_tok < 0 { return -1 }
+        }
+    }
+    return gen_count.to_i32() + 1
+}
+
+@export("zenz3_generate")
+pub fn zenz3_generate(gguf: [u8], q: [u8], f: [f32], mut scratch: [f32], prompt: [u32],
+                      max_new: u32, mut out: [u32]) -> i32 {
+    if q.len() < Q_LEN || f.len() < F_LEN || scratch.len() < SCRATCH_LEN { return -1 }
+    let plen = prompt.len()
+    if plen == 0 || plen > 256 { return -1 }
+    let i: u64 = 0
+    while i < plen {
+        if prompt[i].to_u64() >= 6000 { return -1 }
+        i += 1
+    }
+    let glen = gguf.len()
+    let t2 = f_u64(f, ENGRAM_OFF_F)
+    let t3 = f_u64(f, ENGRAM_OFF_F + 2)
+    let t4 = f_u64(f, ENGRAM_OFF_F + 4)
+    let b2 = SLOT_BYTES[ENGRAM_SLOTS[0]]
+    let b3 = SLOT_BYTES[ENGRAM_SLOTS[1]]
+    let b4 = SLOT_BYTES[ENGRAM_SLOTS[2]]
+    if t2 > glen || b2 > glen - t2 { return -1 }
+    if t3 > glen || b3 > glen - t3 { return -1 }
+    if t4 > glen || b4 > glen - t4 { return -1 }
+    if max_new == 0 { return 1 }
+    provide { CLibM, Raw, std.sys.Threads.Live } {
+        let q_addr = addr_u8(q)
+        let f_addr = addr_f32(f)
+        let scratch_addr = addr_f32(scratch)
+        let qbuf = Vec.filled<i8>(plen * 512, 0)
+        let qbuf_addr = addr_i8(qbuf)
+        let wake_ch = std.sync.Channel.new<u64>(if NUM_WORKERS > 0 { NUM_WORKERS } else { 1u64 })
+        let wake_tx = wake_ch.sink()
+        let ctx = new_ctx(q_addr, f_addr, scratch_addr, qbuf_addr, NUM_WORKERS, move wake_ch, move wake_tx, NUM_WORKERS)
+        let threads = Vec.new_linear<std.sys.Thread<u64>>()
+        let spawned = try_spawn_workers(ctx, NUM_WORKERS, mut threads)
+        let res: i32 = 0
+        if spawned {
+            ctx.active = NUM_WORKERS > 0
+            res = generate_loop(ctx, gguf, q, f, mut scratch, mut qbuf, prompt, max_new, mut out)
+            stop_and_join(ctx, move threads)
+        } else {
+            stop_and_join(ctx, move threads)
+            ctx.active = false
+            res = generate_loop(ctx, gguf, q, f, mut scratch, mut qbuf, prompt, max_new, mut out)
+        }
+        release_ctx(move ctx)
+        return res
+    }
+}

@@ -1,0 +1,129 @@
+namespace mochi_zenz
+
+// Raw-address access used by the per-call worker pool. The runner is an @export
+// root only so that it can hold std.Unsafe; build.sh keeps its symbol local.
+
+@inline
+@overflow(wrap)
+fn ld_f32x8(a: u64) -> simd<f32, 8> needs { std.Unsafe } {
+    let p = std.ffi.Ptr.from_raw<simd<f32, 8>>(a)
+    return p.read_at(0)
+}
+
+@inline
+@overflow(wrap)
+fn st_f32x8(a: u64, v: simd<f32, 8>) needs { std.Unsafe } {
+    let p = std.ffi.MutPtr.from_raw<simd<f32, 8>>(a)
+    p.write_at(0, v)
+}
+
+@inline
+@overflow(wrap)
+fn ld_u8x32(a: u64) -> simd<u8, 32> needs { std.Unsafe } {
+    let p = std.ffi.Ptr.from_raw<simd<u8, 32>>(a)
+    return p.read_at(0)
+}
+
+@inline
+@overflow(wrap)
+fn ld_i8x32(a: u64) -> simd<i8, 32> needs { std.Unsafe } {
+    let p = std.ffi.Ptr.from_raw<simd<i8, 32>>(a)
+    return p.read_at(0)
+}
+
+@inline
+@overflow(wrap)
+fn ld_f32(a: u64) -> f32 needs { std.Unsafe } {
+    let p = std.ffi.Ptr.from_raw<f32>(a)
+    return p.read_at(0)
+}
+
+@inline
+@overflow(wrap)
+fn st_f32(a: u64, v: f32) needs { std.Unsafe } {
+    let p = std.ffi.MutPtr.from_raw<f32>(a)
+    p.write_at(0, v)
+}
+
+@inline
+@overflow(wrap)
+fn ld_u32(a: u64) -> u32 needs { std.Unsafe } {
+    let p = std.ffi.Ptr.from_raw<u32>(a)
+    return p.read_at(0)
+}
+
+@inline
+@overflow(wrap)
+fn addr_u8(s: [u8]) -> u64 needs { CLibM } requires s.len() > 0 {
+    return CLibM.memchr_u8(s, s[0].to_i32(), 1)
+}
+
+@inline
+@overflow(wrap)
+fn addr_f32(s: [f32]) -> u64 needs { CLibM } requires s.len() > 0 {
+    let c = (std.f32.to_bits(s[0]) & 255).to_i32()
+    return CLibM.memchr_f32(s, c, 1)
+}
+
+@inline
+@overflow(wrap)
+fn addr_i8(s: [i8]) -> u64 needs { CLibM } requires s.len() > 0 {
+    let c = s[0].to_i32() & 255
+    return CLibM.memchr_i8(s, c, 1)
+}
+
+@overflow(wrap)
+@export("zenz3_run_task")
+pub fn zenz3_run_task(op: u64, chunk: u64, wid: u64, qa: u64, fa: u64, qba: u64, sa: u64,
+                      p0: u64, p1: u64, p2: u64, p3: u64,
+                      p4: u64, p5: u64, p6: u64, p7: u64) -> u64 {
+    provide { std.Unsafe, CLibM } {
+        if op == 1 {
+            let o0 = chunk * p7
+            if o0 < p2 {
+                let rem = p2 - o0
+                let rows = if p7 < rem { p7 } else { rem }
+                gemm_rows_k256(qa, fa, qba, sa, p0, p1, o0, o0 + rows, p3, p4, p5, p6)
+            }
+        } else if op == 2 {
+            let o0 = chunk * p7
+            if o0 < p2 {
+                let rem = p2 - o0
+                let rows = if p7 < rem { p7 } else { rem }
+                gemm_rows_k512(qa, fa, qba, sa, p0, p1, o0, o0 + rows, p3, p4, p5, p6)
+            }
+        } else if op == 3 {
+            let o0 = chunk * p5
+            if o0 < p0 {
+                let rem = p0 - o0
+                let rows = if p5 < rem { p5 } else { rem }
+                lm_head_range_k256(qa, fa, qba, sa, o0, o0 + rows, p1, p2, p3, p4, chunk)
+            }
+        } else if op == 4 {
+            router_tok(sa, fa, chunk, p0, p1, p2, p4, p5)
+        } else if op == 5 {
+            quantize_row_ptr(sa, p0 + chunk * p1, p2, qba,
+                             chunk * K_Q_STRIDE, SC_QA_SCALE + chunk * K_SCALE_STRIDE)
+        } else if op == 6 {
+            attn_kv_all(sa, p0, p1, p2, p3)
+        } else if op == 7 {
+            let t = chunk / 8
+            let h = chunk % 8
+            attn_head(sa, p0, p1, p2 + t, t, h, p4, wid)
+        } else if op == 8 {
+            rms_tok(sa, fa, p0 + chunk * 256, p1, p2 + chunk * 256)
+        } else if op == 9 {
+            let tok_idx = chunk / p3
+            let part = chunk % p3
+            let tk = ld_u32(p0 + tok_idx * 4).to_u64()
+            silu_part(sa, tk, p2, part)
+        } else if op == 10 {
+            update_res_tok(sa, p0, p1, chunk)
+        } else if op == 11 {
+            let tk = ld_u32(p0 + chunk * 4).to_u64()
+            quantize_row_ptr(sa, p1 + tk * p2, p3, qba,
+                             tk * K_Q_STRIDE, SC_QA_SCALE + tk * K_SCALE_STRIDE)
+        }
+        return 0
+    }
+}
