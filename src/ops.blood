@@ -1,4 +1,4 @@
-namespace mochi_zenz
+namespace zenz
 
 // Raw-pointer versions of the non-GEMM hot operations. They keep the exact
 // arithmetic order of the reference scalar/slice implementation (needed for 999/999)

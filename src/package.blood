@@ -1,5 +1,5 @@
 Package {
-    name: "mochi_zenz"
+    name: "zenz"
     version: "0.3.0"
     ffi: Ffi {
         symbols: ["zenz3_*", "expf", "powf", "cosf", "sinf", "memchr", "sched_yield"]

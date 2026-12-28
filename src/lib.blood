@@ -1,4 +1,4 @@
-namespace mochi_zenz
+namespace zenz
 
 extern service CLibM {
     fn expf(x: f32) -> f32 = "expf"

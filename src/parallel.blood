@@ -1,4 +1,4 @@
-namespace mochi_zenz
+namespace zenz
 
 // Per-call worker pool. Workers are spawned at the start of zenz3_generate and
 // joined before it returns. An operation publishes its arguments under a mutex

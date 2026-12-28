@@ -1,8 +1,9 @@
-# mochi-zenz-blood
+# zenz-blood
 
 かな漢字変換モデル [zenz-v3.5-xsmall](https://huggingface.co/Miwa-Keita/zenz-v3.5-xsmall)（zenz-hc4、Q8_0 GGUF）専用の
 CPU 推論エンジン。[Blood](https://github.com/anomalyco/blood) 0.0.23 で書いた共有ライブラリで、C ABI から使う。
-同じ ABI の Rust 版が [mochi-zenz-rust](https://github.com/eiei114/mochi-zenz-rust) にあり、速度は Rust 版のほうが上。
+同じ ABI の Rust 版が [zenz-rust](https://github.com/eiei114/zenz-rust) にあり、速度は Rust 版のほうが上。
+モデルの作者とは関係のない、非公式の実装。
 
 - 出力は llama.cpp（[azooKey 版](https://github.com/azooKey/llama.cpp)）と 999 件の読みすべてで一致
 - 1 変換 約 6.3 ms（同じ計算機の llama.cpp は 4.8〜7.5 ms、Rust 版は 3.7 ms）
@@ -30,7 +31,7 @@ curl -L -o model.gguf \
 ./build.sh    # mise と clang が必要。Blood 0.0.23 は mise が取得する
 
 g++ -O2 -std=c++20 examples/convert.cpp -o convert -ldl
-./convert model.gguf ./libmochi_zenz.so キョウトデハタラク
+./convert model.gguf ./libzenz.so キョウトデハタラク
 # キョウトデハタラク -> 京都で働く
 ```
 
@@ -53,7 +54,7 @@ g++ -O2 -std=c++20 examples/convert.cpp -o convert -ldl
 
 ```bash
 g++ -O2 -std=c++20 -Wno-narrowing tests/zenz_check.cpp -o tests/zenz-check -ldl
-L=./libmochi_zenz.so
+L=./libzenz.so
 ./tests/zenz-check check model.gguf bench/golden.tsv $L   # llama.cpp の出力 999 件との一致と境界値
 ./tests/zenz-check bench model.gguf 60 $L                 # 速度。複数の .so を並べると交互に測る
 ./tests/zenz-check load  model.gguf 8 $L                  # CPU を 8 プロセスで埋めた状態での速度

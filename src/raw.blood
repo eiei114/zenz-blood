@@ -1,4 +1,4 @@
-namespace mochi_zenz
+namespace zenz
 
 // Raw-address access used by the per-call worker pool. The runner is an @export
 // root only so that it can hold std.Unsafe; build.sh keeps its symbol local.

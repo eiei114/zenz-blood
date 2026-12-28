@@ -123,7 +123,7 @@ ENGRAM_OFF_F = F_ROPE + 8192
 F_LEN = ENGRAM_OFF_F + 8
 
 lines = []
-lines.append('namespace mochi_zenz')
+lines.append('namespace zenz')
 lines.append('')
 lines.append(f'const Q_LEN: u64 = {q_off}')
 lines.append(f'const F_SCALES: u64 = {f_scales}')
